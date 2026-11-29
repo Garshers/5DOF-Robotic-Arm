@@ -970,13 +970,23 @@ class RobotControlGUI:
 
         btn_row = ttk.Frame(self.target_frame)
         btn_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=5)
-        btn_row.columnconfigure((0, 1, 2, 3), weight=1, uniform="g")
+        btn_row.columnconfigure((0, 1), weight=1, uniform="seq_btns")
 
-        ttk.Button(btn_row, text="RUCH PTP", command=self.send_position).grid(row=0, column=0, padx=(0, 2), sticky="ew")
-        ttk.Button(btn_row, text="RUCH LINIOWY", command=self.send_position_linear).grid(row=0, column=1, padx=(2, 0), sticky="ew")
-        ttk.Button(btn_row, text="DODAJ LINIE", command=self.add_linear_trajectory_to_sequence).grid(row=1, column=0, padx=(0, 2), sticky="ew")
-        ttk.Button(btn_row, text="DODAJ PUNKT", command=self.add_point_to_sequence).grid(row=1, column=1, padx=(2, 0), sticky="ew")
-
+        ttk.Button(btn_row, text="DODAJ PUNKT", command=self.add_point_to_sequence).grid(
+            row=0, column=0, padx=(0, 3), pady=(0, 3), sticky="ew"
+        )
+        ttk.Button(btn_row, text="DODAJ LINIE", command=self.add_linear_trajectory_to_sequence).grid(
+            row=0, column=1, padx=(3, 0), pady=(0, 3), sticky="ew"
+        )
+        ttk.Button(btn_row, text="RUCH PTP", command=self.send_position).grid(
+            row=1, column=0, padx=(0, 3), pady=(0, 3), sticky="ew"
+        )
+        ttk.Button(btn_row, text="RUCH LINIOWY", command=self.send_position_linear).grid(
+            row=1, column=1, padx=(3, 0), pady=(0, 3), sticky="ew"
+        )
+        ttk.Button(btn_row, text="DODAJ ORBITOWANIE", command=self.add_orbit_to_sequence).grid(
+            row=2, column=0, columnspan=2, pady=(2, 0), sticky="ew"
+        )
         self.toggle_phi_entry()
 
         # 7. Log
@@ -1527,17 +1537,25 @@ class RobotControlGUI:
 
         last_rads = tuple(math.radians(a) for a in self.robot.get_current_angles()[:5])
         for pt in self.sequence_data:
-            if pt.get('Joints'):
-                raw_joints = list(pt['Joints'])
-                if len(raw_joints) == 4:
-                    raw_joints.append(0.0)
-                last_rads = tuple(math.radians(d) for d in raw_joints[:5])
-            else:
-                phi = pt['Fi'] if not pt.get('Auto_Fi', False) else None
-                roll = pt.get('Rol', 0.0)
-                sol, _ = self.kin.solve_ik(pt['X'], pt['Y'], pt['Z'], last_rads, phi_deg=phi, roll_deg=roll)
-                if sol:
-                    last_rads = sol
+            move_type = pt.get('Move', 'PTP').upper()
+            try:
+                if pt.get('Joints'):
+                    raw_joints = list(pt['Joints'])
+                    if len(raw_joints) == 4:
+                        raw_joints.append(0.0)
+                    last_rads = tuple(math.radians(d) for d in raw_joints[:5])
+                elif move_type == 'ORBIT':
+                    orbit_traj, _ = self.kin.generate_orbit_trajectory(last_rads)
+                    if orbit_traj:
+                        last_rads = tuple(orbit_traj[-1])
+                else:
+                    phi = pt['Fi'] if not pt.get('Auto_Fi', False) else None
+                    roll = pt.get('Rol', 0.0)
+                    sol, _ = self.kin.solve_ik(pt['X'], pt['Y'], pt['Z'], last_rads, phi_deg=phi, roll_deg=roll)
+                    if sol:
+                        last_rads = sol
+            except Exception:
+                continue
 
         T_tcp = self.kin.get_tcp_matrix(*last_rads)
         pos = T_tcp[:3, 3]
@@ -1547,6 +1565,34 @@ class RobotControlGUI:
         fi_deg = math.degrees(math.atan2(a_z, a_radial))
         pose = (float(pos[0]), float(pos[1]), float(pos[2]), fi_deg, math.degrees(last_rads[4]))
         return last_rads, pose
+
+    def add_orbit_to_sequence(self):
+        try:
+            ref_rads, ref_pose = self._get_sequence_reference_state()
+            traj, info = self.kin.generate_orbit_trajectory(ref_rads)
+            if traj is None:
+                messagebox.showerror("Orbitowanie", f"Nie można dodać kroku ORBIT:\n{info}")
+                self.log(f"Odrzucono krok [ORBIT]: {info}")
+                return
+
+            tcp_x, tcp_y, tcp_z = info.get("tcp", ref_pose[:3])
+            self.sequence_data.append({
+                "X": round(float(tcp_x), 2),
+                "Y": round(float(tcp_y), 2),
+                "Z": round(float(tcp_z), 2),
+                "Fi": round(float(info.get("phi0", ref_pose[3])), 2),
+                "Auto_Fi": False,
+                "Rol": round(float(ref_pose[4]), 2),
+                "Move": "ORBIT"
+            })
+            self._update_sequence_display()
+            self.log(
+                f"Dodano krok [ORBIT] (φ {info['phi0']:.1f}° → {info['phi_max']:.1f}° → "
+                f"{info['phi_min']:.1f}° → {info['phi0']:.1f}°, {info['points']} pkt)."
+            )
+        except Exception as e:
+            self.log(f"Błąd dodawania kroku ORBIT: {e}")
+            messagebox.showerror("Błąd", str(e))
 
     def add_point_to_sequence(self):
         try:
@@ -1637,7 +1683,7 @@ class RobotControlGUI:
 
     def play_sequence(self, min_joint_delta_deg=1.5, lin_step_mm=3.0):
         """
-        Rozwija wysokopoziomową listę kroków sekwencji (PTP oraz LIN) do pełnej trajektorii
+        Rozwija wysokopoziomową listę kroków sekwencji (PTP, LIN oraz ORBIT) do pełnej trajektorii
         złączowej, filtruje nadmiarowe węzły pośrednie i wysyła ją paczkowo do ESP32.
         """
         if not self.is_connected:
@@ -1660,6 +1706,7 @@ class RobotControlGUI:
 
         raw_points = []
         point_seq_indices = []
+        point_protected = []
         last_rads = tuple(math.radians(a) for a in self.robot.get_current_angles()[:5])
 
         for seq_idx, pt in enumerate(self.sequence_data):
@@ -1672,7 +1719,21 @@ class RobotControlGUI:
                     rads = tuple(math.radians(d) for d in raw_joints[:5])
                     raw_points.append(rads)
                     point_seq_indices.append(seq_idx)
+                    point_protected.append(True)
                     last_rads = rads
+
+                elif move_type == 'ORBIT':
+                    orbit_traj, info = self.kin.generate_orbit_trajectory(last_rads)
+                    if orbit_traj is None:
+                        self.stop_sequence(f"Błąd odcinka ORBIT w kroku {seq_idx + 1}: {info}")
+                        return
+
+                    start_k = 1 if raw_points and len(orbit_traj) > 1 else 0
+                    for q in orbit_traj[start_k:]:
+                        raw_points.append(tuple(q))
+                        point_seq_indices.append(seq_idx)
+                        point_protected.append(True)
+                    last_rads = tuple(orbit_traj[-1])
 
                 elif move_type == 'LIN':
                     T_tcp = self.kin.get_tcp_matrix(*last_rads)
@@ -1696,9 +1757,10 @@ class RobotControlGUI:
 
                     start_k = 1 if raw_points and len(seg_traj) > 1 else 0
                     for q in seg_traj[start_k:]:
-                        raw_points.append(q)
+                        raw_points.append(tuple(q))
                         point_seq_indices.append(seq_idx)
-                    last_rads = seg_traj[-1]
+                        point_protected.append(False)
+                    last_rads = tuple(seg_traj[-1])
 
                 else:  # PTP
                     phi = pt['Fi'] if not pt.get('Auto_Fi', False) else None
@@ -1709,9 +1771,10 @@ class RobotControlGUI:
                     if sol is None:
                         self.stop_sequence(f"Błąd IK (PTP) w kroku {seq_idx + 1}: {msg}")
                         return
-                    raw_points.append(sol)
+                    raw_points.append(tuple(sol))
                     point_seq_indices.append(seq_idx)
-                    last_rads = sol
+                    point_protected.append(True)
+                    last_rads = tuple(sol)
 
             except Exception as e:
                 self.stop_sequence(f"Błąd przetwarzania kroku {seq_idx + 1}: {e}")
@@ -1736,7 +1799,7 @@ class RobotControlGUI:
                 abs((candidate[j] - prev[j] + math.pi) % (2 * math.pi) - math.pi)
                 for j in range(5)
             )
-            if is_step_boundary or max_diff >= min_delta_rad:
+            if is_step_boundary or point_protected[idx] or max_diff >= min_delta_rad:
                 filtered_points.append(candidate)
                 filtered_seq_map.append(point_seq_indices[idx])
 
@@ -1814,7 +1877,7 @@ class RobotControlGUI:
             ttk.Button(f, text="✕", width=2, command=lambda x=i: self.remove_point(x)).grid(
                 row=0, column=1, rowspan=2, sticky="e"
             )
-            
+
 def main():
     root = tk.Tk()
     app = RobotControlGUI(root)
