@@ -24,7 +24,8 @@ class RobotSerial:
 
         # Aktualne wartości odczytane z kontrolera [X, Y, Z, E, A, S] w stopniach.S
         self.current_angles = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-
+        self.esp_queue_free = 124  # Zgodne z QUEUE_SIZE na ESP32
+        
         # mutex w c++
         self.lock = threading.Lock()
 
@@ -100,13 +101,15 @@ class RobotSerial:
             try:
                 # Blokujący odczyt z UART — czeka na pełną linię lub timeout.
                 raw_line = self.ser.readline()
-                if not raw_line: continue
+                if not raw_line:
+                    continue
 
                 # Dekodowanie odebranych danych.
                 line = raw_line.decode("utf-8", errors="ignore").strip()
-                if not line: continue
+                if not line:
+                    continue
 
-                # Obsługa ramek danych (<X...,Y...,Z...,E...,A...>)
+                # Obsługa ramek danych (<X...,Y...,Z...,E...,S...,A...>)
                 if line.startswith("<") and line.endswith(">"):
                     updates = []
                     items = line[1:-1].split(',')
@@ -116,38 +119,44 @@ class RobotSerial:
                         if len(item) >= 2 and item[0] in AXIS_MAP:
                             try:
                                 updates.append((AXIS_MAP[item[0]], float(item[1:])))
-                            except ValueError: pass
+                            except ValueError:
+                                pass
 
                     # Aktualizacja współdzielonego stanu z blokadą
-                    if updates: # Czy mamy nowe dane do zapisania?
-                        with self.lock: # Blokada na czas zapisu i kopiowania
-                            for idx, val in updates: # Zapisywanie nowych wartości
+                    if updates:
+                        with self.lock:
+                            for idx, val in updates:
                                 self.current_angles[idx] = val
-                            # Zrobiona kopia do wysłania do GUI
                             data_to_send = self.current_angles.copy() if self.gui_callback else None
 
-                        # Callback poza blokadą, żeby nie wieszać wątku, jeżeli GUI byłoby wolne
                         if self.gui_callback and data_to_send:
                             self.gui_callback(data_to_send)
-                            
+
+                # Obsługa raportu wolnych slotów kolejki FIFO (Q:<n>)
+                elif line.startswith("Q:"):
+                    try:
+                        free_slots = int(line.split(":", 1)[1].strip())
+                        with self.lock:
+                            self.esp_queue_free = max(0, free_slots)
+                    except ValueError:
+                        pass
 
                 else:
-                    if self.gui_callback: # Jeżeli nie jest ramką, to wypisz log.
+                    if self.gui_callback:
                         self.gui_callback(None, log_message=line)
 
             except (serial.SerialException, OSError):
-                # Najczęstszy scenariusz to odłączenie kabla w trakcie pracy.
                 self.running = False
                 try:
                     self.ser.close()
-                except Exception: pass
+                except Exception:
+                    pass
 
                 if self.gui_callback:
                     self.gui_callback(None, log_message="#CONNECTION_LOST#")
                 break
 
             except Exception as e:
-                # Inne błędy odczytu nie powinny zatrzymywać całej aplikacji.
                 if self.running and self.gui_callback:
                     self.gui_callback(None, log_message=f"Błąd odczytu: {e}")
                 break
@@ -970,11 +979,12 @@ class RobotControlGUI:
         
         btn_row = ttk.Frame(self.target_frame)
         btn_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=5)
-        btn_row.columnconfigure((0, 1, 2), weight=1, uniform="g")
+        btn_row.columnconfigure((0, 1, 2, 3), weight=1, uniform="g")
         
         ttk.Button(btn_row, text="RUCH PTP", command=self.send_position).grid(row=0, column=0, padx=(0, 2), sticky="ew")
-        ttk.Button(btn_row, text="RUCH LINIOWY", command=self.send_position_linear).grid(row=0, column=1, padx=(2, 2), sticky="ew")
-        ttk.Button(btn_row, text="DODAJ PUNKT", command=self.add_point_to_sequence).grid(row=0, column=2, padx=(2, 0), sticky="ew")
+        ttk.Button(btn_row, text="RUCH LINIOWY", command=self.send_position_linear).grid(row=0, column=1, padx=(2, 0), sticky="ew")
+        ttk.Button(btn_row, text="DODAJ LINIE", command=self.add_linear_trajectory_to_sequence).grid(row=1, column=0, padx=(0, 2), sticky="ew")
+        ttk.Button(btn_row, text="DODAJ PUNKT", command=self.add_point_to_sequence).grid(row=1, column=1, padx=(2, 0), sticky="ew")
 
         self.toggle_phi_entry()
         
@@ -1216,31 +1226,65 @@ class RobotControlGUI:
             self.log(f"Nieoczekiwany błąd: {e}")
             messagebox.showerror("Błąd krytyczny", str(e))
 
-    def execute_linear_trajectory(self, trajectory_joints, delay_ms=10):
+    def execute_linear_trajectory(self, trajectory_joints, delay_ms=25, update_sequence_ui=False):
         """
-        Inicjalizuje asynchroniczne strumieniowanie wygenerowanej trajektorii do sterownika sprzętowego.
-        Wartość delay_ms powinna być skorelowana z POP_INTERVAL_MS na układzie ESP32.
+        Strumieniuje punkty trajektorii nieblokująco przez pętlę zdarzeń GUI
+        z uwzględnieniem kontroli przepływu bufora FIFO mikrokontrolera ESP32.
         """
-        self.trajectory_buffer = trajectory_joints
-        self.trajectory_index = 0
-        self.sequence_playing = True 
-        self._stream_trajectory_point(delay_ms)
+        if self.sequence_timer:
+            self.root.after_cancel(self.sequence_timer)
+            self.sequence_timer = None
 
-    def _stream_trajectory_point(self, delay_ms):
+        self.trajectory_buffer = list(trajectory_joints)
+        self.trajectory_index = 0
+        self.sequence_playing = True
+
+        self.log(
+            f"Rozpoczęto strumieniowanie trajektorii ({len(self.trajectory_buffer)} punktów, "
+            f"interwał {delay_ms} ms)..."
+        )
+        self._stream_trajectory_point(delay_ms, update_sequence_ui=update_sequence_ui)
+
+    def _stream_trajectory_point(self, delay_ms, update_sequence_ui=False):
         """
-        Pojedynczy krok strumieniowania wywoływany rekurencyjnie przez pętlę zdarzeń (Event Loop).
+        Pojedynczy krok strumieniowania wywoływany rekurencyjnie przez pętlę zdarzeń (Event Loop)
+        z kontrolą wolnych miejsc w kolejce trajectoryQueue na ESP32.
         """
-        if not self.sequence_playing or self.trajectory_index >= len(self.trajectory_buffer):
-            self.stop_sequence("Zakończono ruch liniowy")
+        if not self.sequence_playing:
+            return
+
+        if self.trajectory_index >= len(self.trajectory_buffer):
+            self.stop_sequence("Zakończono wysyłanie trajektorii do bufora ESP32")
+            return
+
+        with self.robot.lock:
+            free_slots = self.robot.esp_queue_free
+
+        # Wstrzymanie wysyłania, jeśli bufor na ESP32 ma <= 4 wolne miejsca
+        if free_slots <= 4:
+            self.sequence_timer = self.root.after(
+                max(delay_ms, 30),
+                lambda: self._stream_trajectory_point(delay_ms, update_sequence_ui=update_sequence_ui)
+            )
             return
 
         target_angles = self.trajectory_buffer[self.trajectory_index]
-        self.robot.send_target_angles(*target_angles)
-        
-        self.trajectory_index += 1
-        
-        # Wykorzystanie zdarzeń non-blocking tkintera do zachowania interwału
-        self.sequence_timer = self.root.after(delay_ms, lambda: self._stream_trajectory_point(delay_ms))
+        ok, _ = self.robot.send_target_angles(*target_angles)
+
+        if ok:
+            with self.robot.lock:
+                self.robot.esp_queue_free = max(0, self.robot.esp_queue_free - 1)
+
+            if update_sequence_ui:
+                self.current_sequence_index = self.trajectory_index
+                self._update_sequence_display(self.current_sequence_index)
+
+            self.trajectory_index += 1
+
+        self.sequence_timer = self.root.after(
+            delay_ms,
+            lambda: self._stream_trajectory_point(delay_ms, update_sequence_ui=update_sequence_ui)
+        )
 
     def send_position_linear(self):
         try:
@@ -1280,8 +1324,7 @@ class RobotControlGUI:
                 return
             
             self.log(f"Strumieniowanie danych: {len(trajectory)} węzłów przestrzennych.")
-            # Stała czasowa musi być silnie skorelowana z POP_INTERVAL_MS (10 ms) sprzętowej pętli serwo
-            self.execute_linear_trajectory(trajectory, delay_ms=10)
+            self.execute_linear_trajectory(trajectory, delay_ms=25, update_sequence_ui=False)
 
         except ValueError as e:
             messagebox.showerror("Błąd preprocesingu", str(e))
@@ -1431,7 +1474,7 @@ class RobotControlGUI:
         
         ttk.Button(ctrl, text="WCZYTAJ", command=self.load_sequence_from_json).grid(row=0, column=1, padx=5)
         ttk.Button(ctrl, text="ZAPISZ", command=self.save_sequence_to_json).grid(row=0, column=2, padx=5)
-        self.play_button = ttk.Button(ctrl, text="START SEKWENCJI", command=self.play_sequence, style='Play.TButton')
+        self.play_button = ttk.Button(ctrl, text="START", command=self.play_sequence, style='Play.TButton')
         self.play_button.grid(row=0, column=3, padx=5)
         
         ttk.Separator(frame, orient='horizontal').grid(row=1, column=0, columnspan=2, sticky='ew', pady=5)
@@ -1487,18 +1530,61 @@ class RobotControlGUI:
         if self.sequence_playing:
             self.stop_sequence()
         elif self.sequence_data:
-            self.sequence_playing = True
             self.current_sequence_index = 0
             self.play_button.config(text="STOP SEKWENCJI", style='Stop.TButton')
-            self._execute_sequence_step()
             
+            # Przygotowanie pełnej listy punktów z sekwencji do strumieniowania
+            trajectory_joints = []
+            last_rads = tuple(math.radians(a) for a in self.robot.get_current_angles()[:5])
+
+            for pt in self.sequence_data:
+                try:
+                    if pt.get('Joints'):
+                        raw_joints = list(pt['Joints'])
+                        if len(raw_joints) == 4:
+                            raw_joints.append(0.0)
+                        rads = tuple(math.radians(d) for d in raw_joints[:5])
+                        trajectory_joints.append(rads)
+                        last_rads = rads
+                    else:
+                        phi = pt['Fi'] if not pt['Auto_Fi'] else None
+                        roll = pt.get('Rol', 0.0)
+
+                        sol, _ = self.kin.solve_ik(pt['X'], pt['Y'], pt['Z'], last_rads, phi_deg=phi, roll_deg=roll)
+                        if sol:
+                            trajectory_joints.append(sol)
+                            last_rads = sol
+                except Exception:
+                    continue
+            
+            if not trajectory_joints:
+                self.stop_sequence("Błąd: Pusta lub niepoprawna sekwencja")
+                return
+
+            self.log(f"Odtwarzanie sekwencji: strumieniowanie {len(trajectory_joints)} punktów.")
+            self.execute_linear_trajectory(trajectory_joints, delay_ms=50, update_sequence_ui=True)
+            
+    def _stream_sequence_point(self, delay_ms):
+        if not self.sequence_playing or self.trajectory_index >= len(self.trajectory_buffer):
+            self.stop_sequence("Zakończono odtwarzanie sekwencji")
+            return
+
+        target_angles = self.trajectory_buffer[self.trajectory_index]
+        self.robot.send_target_angles(*target_angles)
+        
+        self.current_sequence_index = self.trajectory_index
+        self._update_sequence_display(self.current_sequence_index)
+        
+        self.trajectory_index += 1
+        self.sequence_timer = self.root.after(delay_ms, lambda: self._stream_sequence_point(delay_ms))
+
     def stop_sequence(self, msg="Stop"):
         self.sequence_playing = False
         if self.sequence_timer:
             self.root.after_cancel(self.sequence_timer)
             self.sequence_timer = None
         if self.play_button:
-            self.play_button.config(text="START SEKWENCJI", style='Play.TButton')
+            self.play_button.config(text="START", style='Play.TButton')
         self.log(msg)
         self._update_sequence_display()
 
@@ -1568,6 +1654,68 @@ class RobotControlGUI:
             else:
                 messagebox.showerror("Błąd", f"Pozycja nieosiągalna:\n{info_msg}")
         except ValueError: pass
+
+    def add_linear_trajectory_to_sequence(self):
+        try:
+            def safe_float(entry, default=0.0):
+                txt = entry.get().strip().replace(',', '.')
+                return float(txt) if txt else default
+
+            x = safe_float(self.x_entry)
+            y = safe_float(self.y_entry)
+            z = safe_float(self.z_entry)
+            phi = safe_float(self.phi_entry) if not self.auto_phi_var.get() else None
+            roll = safe_float(self.roll_entry)
+
+            cur_rads = [math.radians(a) for a in self.robot.get_current_angles()[:5]]
+            
+            # Wyznaczenie wektora stanu początkowego P_0 z macierzy TCP
+            T_tcp = self.kin.get_tcp_matrix(*cur_rads)
+            pos = T_tcp[:3, 3]
+            
+            a_x, a_y, a_z = T_tcp[0, 2], T_tcp[1, 2], T_tcp[2, 2]
+            th1_base = math.atan2(pos[1], pos[0])
+            a_radial = a_x * math.cos(th1_base) + a_y * math.sin(th1_base)
+            fi_rad = math.atan2(a_z, a_radial)
+            
+            start_pose = (pos[0], pos[1], pos[2], math.degrees(fi_rad), math.degrees(cur_rads[4]))
+            end_pose = (x, y, z, phi, roll)
+
+            self.log(f"Generowanie trajektorii liniowej do sekwencji: X={x}, Y={y}, Z={z}")
+            
+            # Generowanie macierzy węzłów przy użyciu modelu kinematyki
+            trajectory, msg = self.kin.generate_linear_trajectory(start_pose, end_pose, tuple(cur_rads))
+            
+            if trajectory is None:
+                messagebox.showerror("Niestabilność kinematyczna", f"Błąd solvera IK:\n{msg}")
+                self.log(f"Przerwano dodawanie trajektorii: {msg}")
+                return
+            
+            # Konwersja każdego węzła z przestrzeni złączowej do formatu zapisu sekwencji
+            added_count = 0
+            for sol in trajectory:
+                pos_w = self.kin.get_joint_positions(*sol)[-1]
+                fi_node = math.atan2(math.sin(sum(sol[1:4])), math.cos(sum(sol[1:4])))
+                
+                self.sequence_data.append({
+                    "X": round(pos_w[0], 2), 
+                    "Y": round(pos_w[1], 2), 
+                    "Z": round(pos_w[2], 2),
+                    "Fi": round(math.degrees(fi_node), 2),
+                    "Rol": round(math.degrees(sol[4]), 2),
+                    "Auto_Fi": False,
+                    "Joints": [math.degrees(r) for r in sol]
+                })
+                added_count += 1
+                
+            self._update_sequence_display()
+            self.log(f"Dodano do sekwencji {added_count} punktów trajektorii liniowej.")
+
+        except ValueError as e:
+            messagebox.showerror("Błąd preprocesingu", str(e))
+        except Exception as e:
+            self.log(f"Błąd algorytmu: {e}")
+            messagebox.showerror("Błąd krytyczny", str(e))
 
     def add_current_angles_to_sequence(self):
         rads = [math.radians(self.angle_sliders[k].get()) for k in ['th1','th2','th3','th4','th5']]

@@ -102,15 +102,17 @@ void communicationTask(void *parameter) {
             readEncoders();
         }
         
-        // Wysyłanie pozycji do Pythona
+        // Wysyłanie pozycji oraz wolnego miejsca w kolejce FIFO do Pythona
         if (now - lastPythonSend >= PYTHON_SEND_INTERVAL) {
             lastPythonSend = now;
             sendPositionToPython();
+            UBaseType_t freeSlots = uxQueueSpacesAvailable(trajectoryQueue);
+            Serial.printf("Q:%u\n", (unsigned int)freeSlots);
         }
         
         vTaskDelay(1); // Oddanie czasu WDT
     }
-}   
+}
   
 void readSerialCommands() {
     while (Serial.available() > 0) {
@@ -210,6 +212,8 @@ void parsePythonCommand(char* cmd) {
 
         // Operacja Push do kolejki FIFO z czasem oczekiwania równym zero (non-blocking)
         if (xQueueSend(trajectoryQueue, &newPoint, 0) != pdPASS) {
+            UBaseType_t freeSlots = uxQueueSpacesAvailable(trajectoryQueue);
+            Serial.printf("Q:%u\n", (unsigned int)freeSlots);
             Serial.println("OSTRZEŻENIE: Przepełnienie bufora trajektorii (Buffer Overflow)!");
         }
     }
@@ -227,10 +231,10 @@ void sendPositionToPython() {
     
     char txBuffer[128]; // Statyczny bufor nadawczy
     
-    // Formatowanie ramki: <Sval,Eval,Zval,Yval,Aval,Xval>
+    // Formatowanie ramki zgodne z AXIS_MAP: <Xval,Yval,Zval,Eval,Sval,Aval>
     int len = snprintf(txBuffer, sizeof(txBuffer), 
-             "<S%.2f,E%.2f,Z%.2f,Y%.2f,A%.2f,X%.2f>",
-             srv, angles[0], angles[1], angles[2], angles[3], angles[4]);
+             "<X%.2f,Y%.2f,Z%.2f,E%.2f,S%.2f,A%.2f>",
+             angles[4], angles[2], angles[1], angles[0], srv, angles[3]);
              
     if (len > 0) {
         Serial.println(txBuffer);
